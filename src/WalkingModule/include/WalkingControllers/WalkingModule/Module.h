@@ -46,6 +46,8 @@
 
 #include <WalkingControllers/YarpUtilities/TransformHelper.h>
 
+#include <WalkingControllers/NavigationHelper/NavigationHelper.h>
+
 // iCub-ctrl
 #include <iCub/ctrl/filters.h>
 
@@ -66,6 +68,7 @@ namespace WalkingControllers
         double m_time; /**< Current time. */
         double m_lastSetGoalTime; /**< Time of the last set goal. */
         double m_maxTimeToWaitForGoal; /**< Maximum time to wait for a goal. */
+        bool m_stopOnGoalTimeout{false}; /**< True if a zero input is set when no goal is received for m_maxTimeToWaitForGoal. */
         std::string m_robot; /**< Robot name. */
 
         bool m_useMPC; /**< True if the MPC controller is used. */
@@ -147,10 +150,15 @@ namespace WalkingControllers
         size_t m_feedbackAttempts;
         double m_feedbackAttemptDelay;
 
+        NavigationHelper m_navHelper;   /** Object that publishes all the infos needed by the navigation stack. */
+        bool m_navHelperUsed{false};
+
         // debug
         std::unique_ptr<iCub::ctrl::Integrator> m_velocityIntegral{nullptr};
 
         BipedalLocomotion::YarpUtilities::VectorsCollectionServer m_vectorsCollectionServer; /**< Logger server. */
+
+        std::chrono::high_resolution_clock::time_point m_startTime;
 
         /**
          * Get the robot model from the resource finder and set it.

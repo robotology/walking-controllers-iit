@@ -53,6 +53,8 @@ bool TrajectoryGenerator::configurePlanner(const yarp::os::Searchable& config)
     double unicycleGain = config.check("unicycleGain", yarp::os::Value(10.0)).asFloat64();
     double stancePhaseDelaySeconds = config.check("stance_phase_delay",yarp::os::Value(0.0)).asFloat64();
 
+    yInfo() << "[TrajectoryGenerator::configurePlanner] sampling_time: " << m_dT << " plannerHorizon: " << m_plannerHorizon << " unicycleGain: " << unicycleGain << " stancePhaseDelaySeconds: " << stancePhaseDelaySeconds;
+
     m_stancePhaseDelay = (std::size_t) std::round(stancePhaseDelaySeconds / m_dT);
 
     if(!YarpUtilities::getVectorFromSearchable(config, "referencePosition", m_referencePointDistance))
@@ -93,10 +95,14 @@ bool TrajectoryGenerator::configurePlanner(const yarp::os::Searchable& config)
     {
         m_unicycleController = UnicycleController::DIRECT;
     }
+    else if (unicycleController == "navigation")
+    {
+        m_unicycleController = UnicycleController::NAVIGATION;
+    }
     else
     {
         yError() << "[configurePlanner] Initialization failed while reading controlType vector. Cannot use"
-                 << unicycleController << "as controllerType. Only personFollowing and direct are available.";
+                 << unicycleController << "as controllerType. Only navigation, personFollowing and direct are available.";
         return false;
     }
 
@@ -210,6 +216,10 @@ bool TrajectoryGenerator::configurePlanner(const yarp::os::Searchable& config)
     m_correctLeft = true;
 
     m_newFreeSpaceEllipse = false;
+
+    yInfo() << "[TrajectoryGenerator::configurePlanner] maxStepDuration: " << maxStepDuration << " nominalDuration: " << nominalDuration << " minStepDuration: " << minStepDuration;
+    yInfo() << "[TrajectoryGenerator::configurePlanner] minAngleVariation: " << minAngleVariation << " maxAngleVariation: " << maxAngleVariation << " minStepLength: " << minStepLength << " maxStepLength: " << maxStepLength;
+    yInfo() << "[TrajectoryGenerator::configurePlanner] minWidth: " << minWidth << " nominalWidth: " << m_nominalWidth << " apexTime: " << apexTime << " unicycleController: " << unicycleController;
 
     if(ok)
     {
@@ -353,26 +363,63 @@ void TrajectoryGenerator::computeThread()
             m_unicyclePose = iDynTree::Transform(unicycleRotation3D, unicyclePosition3D);
         }
 
-        // apply the homogeneous transformation w_H_{unicycle}
-        iDynTree::toEigen(desiredPointInAbsoluteFrame) = unicycleRotation * (iDynTree::toEigen(m_referencePointDistance) +
-                                                                             iDynTree::toEigen(desiredPointInRelativeFrame))
-                + unicyclePosition;
-
-        // clear the old trajectory
-        std::shared_ptr<UnicyclePlanner> unicyclePlanner = m_trajectoryGenerator.unicyclePlanner();
-        unicyclePlanner->clearPersonFollowingDesiredTrajectory();
-
-        // add new point
-        if(!unicyclePlanner->addPersonFollowingDesiredTrajectoryPoint(endTime, desiredPointInAbsoluteFrame))
+        if (m_unicycleController != UnicycleController::NAVIGATION)  //Manual mode
         {
-            // something goes wrong
-            std::lock_guard<std::mutex> guard(m_mutex);
-            m_generatorState = GeneratorState::Configured;
-            yError() << "[TrajectoryGenerator_Thread] Error while setting the new reference.";
-            break;
-        }
+            // apply the homogeneous transformation w_H_{unicycle}
+            iDynTree::toEigen(desiredPointInAbsoluteFrame) = unicycleRotation * (iDynTree::toEigen(m_referencePointDistance) +
+                                                                             iDynTree::toEigen(desiredPointInRelativeFrame))
+                                                            + unicyclePosition;
 
-        unicyclePlanner->setDesiredDirectControl(desiredDirectControl(0), desiredDirectControl(1), desiredDirectControl(2));
+            // clear the old trajectory
+            std::shared_ptr<UnicyclePlanner> unicyclePlanner = m_trajectoryGenerator.unicyclePlanner();
+            unicyclePlanner->clearPersonFollowingDesiredTrajectory();
+
+            // add new point
+            if(!unicyclePlanner->addPersonFollowingDesiredTrajectoryPoint(endTime, desiredPointInAbsoluteFrame))
+            {
+                // something goes wrong
+                std::lock_guard<std::mutex> guard(m_mutex);
+                m_generatorState = GeneratorState::Configured;
+                yError() << "[TrajectoryGenerator_Thread] Error while setting the new reference.";
+                break;
+            }
+
+            unicyclePlanner->setDesiredDirectControl(desiredDirectControl(0), desiredDirectControl(1), desiredDirectControl(2));
+        }
+        else    //UnicycleController::NAVIGATION
+        {
+            //Substute the first path pose to all zeroes:
+            UnicycleState zeroPos;  //force the path from starting at 0,0,0 in robot frame
+            zeroPos.angle = .0;
+            zeroPos.position(0) = .0;
+            zeroPos.position(1) = .0;
+            m_3Dpath.at(0) = zeroPos;   //overwrite first pose
+            //Transform path in "odom" frame -> it is the initial starting robot frame
+            //Use transforms
+            const iDynTree::Transform TF(iDynTree::Rotation::RotZ(unicycleAngle),
+                                         iDynTree::Position(unicyclePosition(0), unicyclePosition(1), 0.0));
+            std::vector<UnicycleState> transformed3DPath;
+            for (size_t i = 1; i < m_3Dpath.size(); ++i)    //the first pose is (0, 0, 0) should not be transformed
+            {
+                iDynTree::Position pos;
+                pos(0) = m_3Dpath.at(i).position(0);    //x
+                pos(1) = m_3Dpath.at(i).position(1);    //y
+                pos(2) = 0.0;                           //z
+
+                pos = TF*pos;   //apply transform
+                UnicycleState transformedPose;
+                transformedPose.position(0) = pos(0);
+                transformedPose.position(1) = pos(1);
+                transformedPose.angle = m_3Dpath[i].angle + TF.getRotation().asRPY()(2);
+                yDebug() << "i: " << i << " X: " << transformedPose.position(0) << " Y: " << transformedPose.position(1) << " transformedPose.angle: " << transformedPose.angle;
+                transformed3DPath.push_back(transformedPose);
+            }
+            
+            if (! m_trajectoryGenerator.unicyclePlanner()->setNavigationPath(transformed3DPath))
+            {
+                yErrorThrottle(1.0) << "[TrajectoryGenerator_Thread] Unable to set the navigation path to the planner.";
+            }
+        }
 
         if (!m_dcmGenerator->setDCMInitialState(initialState)) {
             // something goes wrong
@@ -449,6 +496,28 @@ bool TrajectoryGenerator::generateFirstTrajectories(const iDynTree::Position& in
     // set initial and final times
     double initTime = 0;
     double endTime = initTime + m_plannerHorizon;
+
+    //set dummy path for generating first trajectory
+    //pass a path with poses of all zeroes
+    if (m_unicycleController == UnicycleController::NAVIGATION)
+    {
+        endTime = initTime + m_dT;  //we don't want the robot to step in place
+        m_3Dpath.clear();
+        std::vector<UnicycleState> tmp_vector;
+        for (size_t i = 0; i < 3; ++i)
+        {
+            UnicycleState tmp_pose;
+            tmp_pose.position(0) = .0;      //x
+            tmp_pose.position(1) = .0;      //y
+            tmp_pose.angle = .0;            //theta
+            m_3Dpath.push_back(tmp_pose);
+        }
+        if (! m_trajectoryGenerator.unicyclePlanner()->setNavigationPath(m_3Dpath))
+        {
+            yErrorThrottle(1.0) << "[generateFirstTrajectories] Unable to set the navigation path to the planner.";
+            return false;
+        }
+    }
 
     // at the beginning iCub has to stop
     m_personFollowingDesiredPoint(0) = m_referencePointDistance(0) + initialBasePosition(0);
@@ -560,6 +629,29 @@ bool TrajectoryGenerator::generateFirstTrajectories(const iDynTree::Transform &l
         right->addStep(rightPosition, rightAngle, 0.0);
     }
 
+    //set dummy path for generating first trajectory -TODO
+    //pass a path with poses of all zeroes
+    if (m_unicycleController == UnicycleController::NAVIGATION)
+    {
+        endTime = initTime + m_dT;  //we don't want the robot to step in place
+        m_3Dpath.clear();
+        std::vector<UnicycleState> tmp_vector;
+        for (size_t i = 0; i < 3; ++i)
+        {
+            UnicycleState tmp_pose;
+            tmp_pose.position(0) = .0;      //x
+            tmp_pose.position(1) = .0;      //y
+            tmp_pose.angle = .0;            //theta
+            //tmp_pose.push_back(tmp_pose);
+            m_3Dpath.push_back(tmp_pose);
+        }
+        if (! m_trajectoryGenerator.unicyclePlanner()->setNavigationPath(m_3Dpath))
+        {
+            yErrorThrottle(1.0) << "[generateFirstTrajectories] Unable to set the navigation path to the planner.";
+            return false;
+        }
+    }
+
     // generate the first trajectories
     if(!m_trajectoryGenerator.generate(initTime, m_dT, endTime))
     {
@@ -598,6 +690,11 @@ bool TrajectoryGenerator::updateTrajectories(double initTime, const iDynTree::Ve
         m_personFollowingDesiredPoint.zero();
         m_desiredDirectControl.zero();
 
+        if (m_3Dpath.size() > 0)
+        {
+            m_3Dpath.clear();
+        }
+
         if (m_unicycleController == UnicycleController::PERSON_FOLLOWING)
         {
             if (plannerDesiredInput.size() < 2)
@@ -630,6 +727,37 @@ bool TrajectoryGenerator::updateTrajectories(double initTime, const iDynTree::Ve
                 m_desiredDirectControl(1) = plannerDesiredInput(1);
                 m_desiredDirectControl(2) = plannerDesiredInput(2);
             }
+        }
+        else if (m_unicycleController == UnicycleController::NAVIGATION)
+        {
+            if (plannerDesiredInput.size() < 3)
+            {
+                yWarning() << "[updateTrajectories] The plannerDesiredInput is supposed to have dimension bigger or equal to 3, while it has dimension " << plannerDesiredInput.size()
+                                    << ". Using zero input.";
+                //pass a path with two poses of all zeroes
+                std::vector<UnicycleState> tmp_vector;
+                for (size_t i = 0; i < 2; ++i)
+                {
+                    UnicycleState tmp_pose;
+                    tmp_pose.position(0) = .0;      //x
+                    tmp_pose.position(1) = .0;      //y
+                    tmp_pose.angle = .0;            //theta
+                    m_3Dpath.push_back(tmp_pose);
+                }
+            }
+            else
+            {
+                std::vector<UnicycleState> tmp_vector;
+                for (size_t i = 0; i < std::trunc(plannerDesiredInput.size()/3); ++i)
+                {
+                    UnicycleState tmp_pose;
+                    tmp_pose.position(0) = plannerDesiredInput(i*3);     //x
+                    tmp_pose.position(1) = plannerDesiredInput(i*3 + 1); //y
+                    tmp_pose.angle = plannerDesiredInput(i*3 + 2);       //theta
+                    m_3Dpath.push_back(tmp_pose);
+                }
+            }
+            yInfo()<<"Setting Navigation Path of size: " << m_3Dpath.size();
         }
 
         m_initTime = initTime;
@@ -869,7 +997,101 @@ const iDynTree::Rotation& TrajectoryGenerator::getChestAdditionalRotation() cons
     return m_chestAdditionalRotation;
 }
 
+bool TrajectoryGenerator::getFootprints(std::vector<Pose>& leftFootprints, std::vector<Pose>& rightFootprints)
+{
+    auto leftDequeue = m_trajectoryGenerator.getLeftFootPrint()->getSteps();
+    leftFootprints.resize(leftDequeue.size());
+    for (size_t i = 0; i < leftDequeue.size(); ++i)
+    {
+        Pose pose;
+        pose.x = leftDequeue.at(i).position(0);
+        pose.y = leftDequeue.at(i).position(1);
+        pose.theta = leftDequeue.at(i).angle;
+        leftFootprints[i] = pose;
+    }
+
+    auto rightDeque = m_trajectoryGenerator.getRightFootPrint()->getSteps();
+    rightFootprints.resize(rightDeque.size());
+    for (size_t i = 0; i < rightDeque.size(); ++i)
+    {
+        Pose pose;
+        pose.x = rightDeque.at(i).position(0);
+        pose.y = rightDeque.at(i).position(1);
+        pose.theta = rightDeque.at(i).angle;
+        rightFootprints[i] = pose;
+    }
+    
+    return true;
+}
+
+bool TrajectoryGenerator::getUnicycleState(const std::string& stanceFoot, iDynTree::Vector3& virtualUnicyclePose, iDynTree::Vector3& referenceUnicyclePose)
+{
+    double nominalWidth;
+    iDynTree::Vector2 measuredPositionLeft, measuredPositionRight;
+    double measuredAngleLeft, measuredAngleRight;
+    double leftYawDeltaInRad, rightYawDeltaInRad;
+    // left foot
+    measuredPositionLeft(0) = m_measuredTransformLeft.getPosition()(0);
+    measuredPositionLeft(1) = m_measuredTransformLeft.getPosition()(1);
+    measuredAngleLeft = m_measuredTransformLeft.getRotation().asRPY()(2);
+    leftYawDeltaInRad = m_leftYawDeltaInRad;
+    // right foot
+    measuredPositionRight(0) = m_measuredTransformRight.getPosition()(0);
+    measuredPositionRight(1) = m_measuredTransformRight.getPosition()(1);
+    measuredAngleRight = m_measuredTransformRight.getRotation().asRPY()(2);
+    rightYawDeltaInRad = m_rightYawDeltaInRad;
+    nominalWidth = m_nominalWidth;
+
+    Eigen::Vector2d unicyclePositionFromStanceFoot, footPosition, unicyclePosition, unicycleOdom;
+    unicyclePositionFromStanceFoot(0) = 0.0;
+    Eigen::Matrix2d unicycleRotation; //rotation world -> unicycle
+    double unicycleAngleOdom;
+
+    if (stanceFoot == "left")
+    {
+        unicyclePositionFromStanceFoot(1) = -nominalWidth/2;
+        unicycleAngleOdom = measuredAngleLeft - leftYawDeltaInRad;
+        footPosition = iDynTree::toEigen(measuredPositionLeft);
+    }
+    else if (stanceFoot == "right")
+    {
+        unicyclePositionFromStanceFoot(1) = nominalWidth/2;
+        unicycleAngleOdom = measuredAngleRight - rightYawDeltaInRad;
+        footPosition = iDynTree::toEigen(measuredPositionRight);
+    }
+    else
+    {
+        return false;
+    }
+
+    //Odom (expressed in odom frame)
+    double s_theta = std::sin(unicycleAngleOdom);
+    double c_theta = std::cos(unicycleAngleOdom);
+    unicycleRotation(0,0) = c_theta;
+    unicycleRotation(0,1) = -s_theta;
+    unicycleRotation(1,0) = s_theta;
+    unicycleRotation(1,1) = c_theta;
+    unicyclePosition = unicycleRotation * unicyclePositionFromStanceFoot;   // position in respect to the support foot
+    unicycleOdom = unicyclePosition + footPosition;     //postion in odom frame
+    virtualUnicyclePose(0) = unicycleOdom(0);
+    virtualUnicyclePose(1) = unicycleOdom(1);
+    virtualUnicyclePose(2) = unicycleAngleOdom;
+
+    iDynTree::Vector2 referencePointInAbsoluteFrame;
+    iDynTree::toEigen(referencePointInAbsoluteFrame) = unicycleRotation * (iDynTree::toEigen(m_referencePointDistance)) + unicycleOdom;
+    referenceUnicyclePose(0) = referencePointInAbsoluteFrame(0);
+    referenceUnicyclePose(1) = referencePointInAbsoluteFrame(1);
+    referenceUnicyclePose(2) = unicycleAngleOdom;
+    
+    return true;
+}
+
 const iDynTree::Transform& WalkingControllers::TrajectoryGenerator::getUnicyclePose() const
 {
     return m_unicyclePose;
+}
+
+UnicycleController WalkingControllers::TrajectoryGenerator::getUnicycleController() const
+{
+    return m_unicycleController;
 }

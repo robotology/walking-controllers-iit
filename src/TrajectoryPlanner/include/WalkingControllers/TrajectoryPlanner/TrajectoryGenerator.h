@@ -70,6 +70,8 @@ namespace WalkingControllers
         FreeSpaceEllipse m_freeSpaceEllipse; /**< The free space ellipse object. */
         bool m_newFreeSpaceEllipse; /**< Check if the free space ellipse has been updated. */
 
+        std::vector<UnicycleState> m_3Dpath; /**< Path of 3D poses (x, y, theta) in the odom reference frame */
+
         std::mutex m_mutex; /**< Mutex. */
 
         iDynTree::Rotation m_chestAdditionalRotation; /**< Additional rotation to be applied to the chest. */
@@ -270,12 +272,42 @@ namespace WalkingControllers
          */
         const iDynTree::Rotation& getChestAdditionalRotation() const;
 
+        struct Pose     /**< Struct representing a pose in a plane 2.5D */
+        {
+            double x;
+            double y;
+            double theta;
+        };
+
+        /**
+         * Get the footprints planned by the unicycle generator
+         * @param leftFootprints vector containing the desired poses of the left foot on the xy plane
+         * @param rightFootprints vector containing the desired poses of the right foot on the xy plane
+         * @return true/false in case of success/failure.
+         */
+        bool getFootprints(std::vector<Pose>& leftFootprints, std::vector<Pose>& rightFootprints);
+
+        /**
+         * Get the unicycle state from the feet of the robot in the odom frame (aka world frame)
+         * @param stanceFoot string with the stance foot
+         * @param virtualUnicyclePose pose of the virtual unicycle in the odom frame
+         * @param referenceUnicyclePose pose of the reference virtual unicycle in the odom frame
+         * @return true/false in case of success/failure.
+         */
+        bool getUnicycleState(const std::string& stanceFoot, iDynTree::Vector3& virtualUnicyclePose, iDynTree::Vector3& referenceUnicyclePose);
+
         /**
          * Get the unicycle pose
          * Note that this pose is updated only when the planner is called.
          * @return the unicycle pose
          */
         const iDynTree::Transform& getUnicyclePose() const;
+
+        /**
+         * Get the unicycle controller selected in the configuration (controlType).
+         * @return the unicycle controller
+         */
+        UnicycleController getUnicycleController() const;
     };
 };
 

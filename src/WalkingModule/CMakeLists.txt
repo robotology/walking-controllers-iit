@@ -12,6 +12,7 @@ add_walking_controllers_application(
   HEADERS include/WalkingControllers/WalkingModule/Module.h
   LINK_LIBRARIES WalkingControllers::YarpUtilities
                  WalkingControllers::iDynTreeUtilities
+                 WalkingControllers::NavigationHelper 
                  WalkingControllers::StdUtilities
                  WalkingControllers::RobotInterface
                  WalkingControllers::KinDynWrapper

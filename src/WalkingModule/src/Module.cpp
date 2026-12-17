@@ -5,6 +5,8 @@
 #include <iostream>
 #include <memory>
 #include <algorithm>
+#include <chrono>
+#include <ctime>
 
 // YARP
 #include <yarp/eigen/Eigen.h>
@@ -14,6 +16,8 @@
 #include <yarp/sig/Matrix.h>
 #include <yarp/sig/Vector.h>
 #include <yarp/os/LogStream.h>
+#include <yarp/os/Stamp.h>
+#include <yarp/os/NetworkClock.h>
 
 // iDynTree
 #include <iDynTree/VectorFixSize.h>
@@ -68,6 +72,9 @@ bool WalkingModule::advanceReferenceSignals()
 
     m_leftInContact.pop_front();
     m_leftInContact.push_back(m_leftInContact.back());
+    
+    if (m_navHelperUsed)
+        m_navHelper.updateFeetDeques(m_leftInContact, m_rightInContact);
 
     m_isLeftFixedFrame.pop_front();
     m_isLeftFixedFrame.push_back(m_isLeftFixedFrame.back());
@@ -231,6 +238,16 @@ bool WalkingModule::configure(yarp::os::ResourceFinder &rf)
     {
         yError() << "[configure] Unable to initialize the planner.";
         return false;
+    }
+
+    // Stopping the robot when the goal is not updated only makes sense for velocity-like inputs
+    // (e.g. a joypad). In navigation mode the planner keeps following the last received path,
+    // and a zero input would be read as a path with a single pose.
+    m_stopOnGoalTimeout = m_maxTimeToWaitForGoal > 0.0
+        && m_trajectoryGenerator->getUnicycleController() != UnicycleController::NAVIGATION;
+    if (!m_stopOnGoalTimeout)
+    {
+        yInfo() << "[configure] The robot will not be stopped if the goal is not updated.";
     }
 
     // initialize the Free space ellipse manager
@@ -471,6 +488,31 @@ bool WalkingModule::configure(yarp::os::ResourceFinder &rf)
     m_qDesired.resize(m_robotControlHelper->getActuatedDoFs());
     m_dqDesired.resize(m_robotControlHelper->getActuatedDoFs());
 
+    yarp::os::Bottle navigationOptions = rf.findGroup("NAVIGATION");
+    
+    // start the threads used for computing navigation needed infos
+    if (!navigationOptions.isNull())
+    {
+        if (navigationOptions.check("plannerMode", yarp::os::Value("manual")).asString() == "navigation")
+        {
+            m_navHelperUsed = true;
+            if(!m_navHelper.init(navigationOptions, m_FKSolver, m_stableDCMModel, m_trajectoryGenerator))
+            {
+                yError() << "[WalkingModule::configure] Could not initialize the Navigation Helper";
+            }
+            yInfo() << "[WalkingModule::configure] Configured Navigation Helper.";
+        }
+        else
+        {
+            m_navHelperUsed = false;
+        }
+    }
+    else
+    {
+        m_navHelperUsed = false;
+    }
+    
+    
     yInfo() << "[WalkingModule::configure] Ready to play! Please prepare the robot.";
 
     return true;
@@ -494,6 +536,9 @@ void WalkingModule::applyGoalScaling(yarp::sig::Vector &plannerInput)
 
 bool WalkingModule::close()
 {
+    if(m_navHelperUsed)
+        m_navHelper.closeHelper();
+
     // restore PID
     m_robotControlHelper->getPIDHandler().restorePIDs();
 
@@ -698,6 +743,7 @@ bool WalkingModule::updateModule()
         desiredUnicyclePosition = m_desiredUnyciclePositionPort.read(false);
         if (desiredUnicyclePosition != nullptr)
         {
+            m_startTime = std::chrono::high_resolution_clock::now();
             applyGoalScaling(*desiredUnicyclePosition);
             if (!setPlannerInput(*desiredUnicyclePosition))
             {
@@ -706,7 +752,7 @@ bool WalkingModule::updateModule()
             }
             m_lastSetGoalTime = m_time;
         }
-        else if (!m_firstRun && ((m_time - m_lastSetGoalTime) > m_maxTimeToWaitForGoal))
+        else if (m_stopOnGoalTimeout && !m_firstRun && ((m_time - m_lastSetGoalTime) > m_maxTimeToWaitForGoal))
         {
             yarp::sig::Vector dummy(3, 0.0);
             if (!setPlannerInput(dummy))
@@ -746,6 +792,8 @@ bool WalkingModule::updateModule()
                     yError() << "[WalkingModule::updateModule] Error while updating trajectories. They were not computed yet.";
                     return false;
                 }
+                auto duration = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - m_startTime);
+                yInfo("Time passed since input received and trajectory merged: %f", duration.count());
                 m_newTrajectoryRequired = false;
                 resetTrajectory = true;
             }
@@ -1021,6 +1069,15 @@ bool WalkingModule::updateModule()
         {
             yError() << "[WalkingModule::updateModule] Error while setting the reference position to iCub.";
             return false;
+        }
+
+        //Send footsteps info on port (x, y, yaw) wrt root_link
+        if (m_navHelperUsed)
+        {
+            if(!m_navHelper.publishPlannedFootsteps(m_trajectoryGenerator))
+            {
+                yWarning() << "[WalkingModule::updateModule] Unable to publish footsteps";
+            }
         }
 
         // send data to the logger
@@ -1449,6 +1506,9 @@ bool WalkingModule::updateTrajectories(const size_t &mergePoint)
     StdUtilities::appendVectorToDeque(leftInContact, m_leftInContact, mergePoint);
     StdUtilities::appendVectorToDeque(rightInContact, m_rightInContact, mergePoint);
 
+    if (m_navHelperUsed)
+        m_navHelper.updateFeetDeques(m_leftInContact, m_rightInContact);
+    
     StdUtilities::appendVectorToDeque(comHeightTrajectory, m_comHeightTrajectory, mergePoint);
     StdUtilities::appendVectorToDeque(comHeightVelocity, m_comHeightVelocity, mergePoint);
 
@@ -1608,8 +1668,8 @@ bool WalkingModule::setPlannerInput(const yarp::sig::Vector &plannerInput)
 bool WalkingModule::setGoal(const yarp::sig::Vector &plannerInput)
 {
     std::lock_guard<std::mutex> guard(m_mutex);
-
-    if (m_robotState != WalkingFSM::Walking)
+    m_startTime = std::chrono::high_resolution_clock::now();
+    if(m_robotState != WalkingFSM::Walking)
         return false;
 
     return setPlannerInput(plannerInput);
